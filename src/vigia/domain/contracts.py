@@ -335,8 +335,23 @@ class Release(BaseModel):
     summary: str = ""
 
 
+class CodeChange(BaseModel):
+    """Commit on the repository's default branch, without deployment confirmation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    service: str
+    repository: str
+    sha: str
+    previous_sha: str = ""
+    changed_at: datetime
+    summary: str = ""
+    change_type: str = "code_commit"
+    deployment_status: str = "unverified"
+
+
 class ReleaseResolution(BaseModel):
-    """Active releases resolved at a point in time."""
+    """Deployment resolution or recent history, keeping code changes separate."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -345,6 +360,7 @@ class ReleaseResolution(BaseModel):
     environment: str
     resolved_at: datetime
     releases: list[Release] = Field(default_factory=list)
+    code_changes: list[CodeChange] = Field(default_factory=list)
     note: str = ""
 
 
@@ -492,6 +508,10 @@ class LogQueryResult(BaseModel):
     before_cutoff_count: int = 0
     first_occurrence: datetime | None = None
     examples: list[str] = Field(default_factory=list)
+    records_received: int | None = None
+    records_reviewed: int | None = None
+    sample_examples: list[str] = Field(default_factory=list)
+    result_limited: bool = False
     cohort_counts: dict[str, int] = Field(default_factory=dict)
     cohort_requests: dict[str, int] = Field(default_factory=dict)
     cohort_error_rates: dict[str, float | None] = Field(default_factory=dict)

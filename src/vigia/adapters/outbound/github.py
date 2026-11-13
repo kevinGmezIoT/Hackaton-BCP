@@ -10,6 +10,7 @@ from vigia.adapters.outbound.http_telemetry import HttpGetFn, _default_http_get
 from vigia.adapters.outbound.local_git import _SAFE_SHA_PATTERN, _validate_relative_path
 from vigia.domain.contracts import (
     CodeDiff,
+    CodeChange,
     CodeSnippet,
     ConnectorStatus,
     DiffFile,
@@ -251,14 +252,7 @@ class GitHubReleaseSourceAdapter:
         at_time: datetime,
     ) -> ReleaseResolution:
         status, releases, note = self._fetch_deployments(service, environment)
-        if status != ConnectorStatus.OK:
-            return ReleaseResolution(
-                status=status,
-                service=service,
-                environment=environment,
-                resolved_at=at_time,
-                note=note,
-            )
+        commit_status, code_changes, commit_note = self._fetch_recent_commits(service, hours, at_time)
         since = at_time - timedelta(hours=hours)
         candidates = [
             r
@@ -267,14 +261,65 @@ class GitHubReleaseSourceAdapter:
             and since <= r.deployed_at <= at_time
         ]
         candidates.sort(key=lambda r: r.deployed_at, reverse=True)
+        failures = [s for s in (commit_status, status)
+                    if s in {ConnectorStatus.UNAUTHORIZED, ConnectorStatus.CONNECTOR_UNAVAILABLE}]
+        result_status = (ConnectorStatus.OK if candidates or code_changes
+                         else failures[0] if failures else ConnectorStatus.NO_RESULTS)
+        notes = [n for n in (note, commit_note) if n]
+        if not candidates:
+            notes.append(f"No confirmed deployments in the last {hours}h.")
+        if code_changes:
+            notes.append("Code commits are from the default branch; deployment is unverified.")
         return ReleaseResolution(
-            status=ConnectorStatus.OK if candidates else ConnectorStatus.NO_RESULTS,
+            status=result_status,
             service=service,
             environment=environment,
             resolved_at=at_time,
             releases=candidates,
-            note="" if candidates else f"No deployments in the last {hours}h.",
+            code_changes=code_changes,
+            note=" ".join(notes),
         )
+
+    def _fetch_recent_commits(
+        self, service: str, hours: int, at_time: datetime,
+    ) -> tuple[ConnectorStatus, list[CodeChange], str]:
+        repo = self._service_repos.get(service.lower())
+        if repo is None:
+            return ConnectorStatus.UNAUTHORIZED, [], f"Service '{service}' has no authorized GitHub repository."
+        since = at_time - timedelta(hours=hours)
+        changes: dict[str, CodeChange] = {}
+        url = f"{self._base_url}/repos/{repo}/commits"
+        # Without `sha`, GitHub selects the repository's default branch.
+        for page in range(1, 4):
+            code, payload = self._get_json_with_retry(url, {
+                "since": since.isoformat(), "until": at_time.isoformat(),
+                "per_page": "100", "page": str(page),
+            })
+            if code in {401, 403}:
+                return ConnectorStatus.UNAUTHORIZED, list(changes.values()), "GitHub Commits permission denied."
+            if code != 200 or not isinstance(payload, list):
+                return ConnectorStatus.CONNECTOR_UNAVAILABLE, list(changes.values()), f"GitHub Commits unavailable (HTTP {code})."
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    sha = str(item["sha"])
+                    commit = item["commit"]
+                    timestamp = _parse_github_timestamp((commit.get("committer") or {}).get("date"))
+                    if not _SAFE_SHA_PATTERN.fullmatch(sha) or timestamp is None or not since <= timestamp <= at_time:
+                        continue
+                    parents = item.get("parents") or []
+                    previous_sha = str(parents[0].get("sha", "")) if parents else ""
+                    changes[sha] = CodeChange(
+                        service=service, repository=repo, sha=sha, previous_sha=previous_sha,
+                        changed_at=timestamp, summary=str(commit.get("message", "")).split("\n", 1)[0],
+                    )
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+            if len(payload) < 100:
+                return ConnectorStatus.OK, sorted(changes.values(), key=lambda c: c.changed_at, reverse=True), ""
+        return (ConnectorStatus.OK, sorted(changes.values(), key=lambda c: c.changed_at, reverse=True),
+                "Commit history limited to 300 records; additional changes may exist.")
 
 
 class GitHubRepositoryAdapter:

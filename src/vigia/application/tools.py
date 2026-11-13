@@ -113,7 +113,7 @@ class DetectAnomalyInput(BaseModel):
 
 class SearchLogsInput(BaseModel):
     service: str = Field(description="Service name or alias.")
-    pattern: str = Field(description="Case-insensitive substring or pattern to count in logs.")
+    pattern: str = Field(description="Case-insensitive text substring. '*' selects error records, not every request. Successful request samples are returned separately.")
     window_minutes: int = Field(default=30, ge=1, le=240, description="Lookback window in minutes.")
     cohort: str | None = Field(
         default=None,
@@ -462,21 +462,46 @@ class CaseToolKit:
             )
             evidence_ids.append(ev.evidence_id)
 
+        for change in result.code_changes:
+            ev = self._registry.record(
+                service=canonical, environment=env, observed_at=cutoff,
+                source="code_change", reproducible_reference=f"{change.repository}:{change.sha}",
+                observed_fact=(f"Code commit {change.sha} in the default branch of {change.repository} "
+                               f"at {change.changed_at.isoformat()}: {change.summary}. Deployment unverified."),
+                revision=change.sha, window=f"last_{hours}h_until_{cutoff.isoformat()}",
+                observation_type="code_change", comparison_result="undeployed_candidate",
+            )
+            evidence_ids.append(ev.evidence_id)
+
         if result.status != ConnectorStatus.OK:
             self._registry.record_gap(
                 f"change_log ({canonical}): {result.status.value} - {result.note}"
             )
 
-        summary = f"Found {len(result.releases)} change(s) for {canonical} in last {hours}h"
+        summary = (f"Se encontraron {len(result.code_changes)} cambios de código y "
+                   f"{len(result.releases)} despliegues registrados para {canonical} en las últimas {hours} h.")
+        if result.code_changes:
+            summary += " La presencia de un commit no confirma su despliegue."
+        if result.status not in {ConnectorStatus.OK, ConnectorStatus.NO_RESULTS}:
+            summary += f" Fuente incompleta: {result.status.value}. {result.note}"
+        deployments = [
+            {"id": r.release_id, "hora": r.deployed_at.strftime("%H:%M:%S"),
+             "desplegado_en": r.deployed_at.isoformat(), "tipo": "despliegue",
+             "servicio": r.service, "descripcion": r.summary}
+            for r in sorted(result.releases, key=lambda item: item.deployed_at, reverse=True)
+        ]
+        code_changes = [
+            {"id": f"COMMIT-{c.sha[:12]}", "hora": c.changed_at.strftime("%H:%M:%S"),
+             "cambiado_en": c.changed_at.isoformat(), "tipo": "codigo", "sha": c.sha,
+             "previous_sha": c.previous_sha, "servicio": c.service,
+             "descripcion": c.summary, "deployment_status": c.deployment_status}
+            for c in result.code_changes
+        ]
         self._audit_and_emit(
             tool_name="list_changes",
             sanitized_args={"service": canonical, "hours": hours},
-            payload={"despliegues": [
-                {"id": r.release_id, "hora": r.deployed_at.strftime("%H:%M:%S"),
-                 "desplegado_en": r.deployed_at.isoformat(),
-                 "servicio": r.service, "descripcion": r.summary}
-                for r in sorted(result.releases, key=lambda item: item.deployed_at, reverse=True)
-            ]},
+            payload={"despliegues": deployments, "cambios": deployments + code_changes,
+                     "detalle_fuente": result.note},
             status=result.status.value,
             summary=summary,
             references=evidence_ids,
@@ -486,7 +511,9 @@ class CaseToolKit:
                 "status": result.status.value,
                 "service": canonical,
                 "evidence_ids": evidence_ids,
-                "changes": [r.model_dump(mode="json") for r in result.releases],
+                "changes": ([{**r.model_dump(mode="json"), "change_type": "deployment"}
+                             for r in result.releases]
+                            + [c.model_dump(mode="json") for c in result.code_changes]),
                 "note": result.note,
             }
         )
@@ -873,7 +900,8 @@ class CaseToolKit:
                     f"Pattern '{pattern}' matched {result.total} log(s) "
                     f"(first_occurrence={first_str}, cohorts={result.cohort_counts}, "
                     f"requests={result.cohort_requests}, rates={result.cohort_error_rates}, "
-                    f"uncovered={result.uncovered_cohorts})"
+                    f"uncovered={result.uncovered_cohorts}, reviewed_records={result.records_reviewed}, "
+                    f"limited={result.result_limited}). {result.note}"
                 ),
                 revision=active_release_id,
                 window=f"{result.window_start.isoformat()}..{result.window_end.isoformat()}",
@@ -890,6 +918,14 @@ class CaseToolKit:
                 f"Logs '{pattern}' on {canonical}: {result.total} matches "
                 f"(first={first_str}, rates={result.cohort_error_rates})"
             )
+            if result.records_reviewed is not None:
+                selection = "errores" if pattern == "*" else "coincidencias del texto buscado"
+                summary = (f"Se recibieron {result.records_received} registros; se revisaron "
+                           f"{result.records_reviewed} en la ventana de {canonical}: "
+                           f"{result.total} {selection}.")
+            if result.result_limited:
+                summary += " La API devolvió una muestra limitada; no cubre necesariamente toda la ventana."
+                self._registry.record_gap(f"logs ({canonical}): {result.note}")
         else:
             gap = f"logs ({canonical}): {result.status.value} - {result.note}"
             self._registry.record_gap(gap)
@@ -897,7 +933,13 @@ class CaseToolKit:
 
         self._audit_and_emit(
             tool_name="search_logs",
-            payload={"total": result.total, "primera_ocurrencia_iso": (
+            payload={"total": result.total, "registros_recibidos": result.records_received,
+                     "registros_revisados": result.records_reviewed,
+                     "muestra_registros": result.sample_examples,
+                     "ejemplos_coincidencias": result.examples,
+                     "limitado": result.result_limited, "cobertura": result.coverage,
+                     "filtro": "errores" if pattern == "*" else "texto",
+                     "nota": result.note, "primera_ocurrencia_iso": (
                 result.first_occurrence.isoformat() if result.first_occurrence else None
             ), "primera_ocurrencia": (
                 result.first_occurrence.strftime("%H:%M:%S") if result.first_occurrence else None

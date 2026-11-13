@@ -1036,6 +1036,8 @@ class RestTelemetryApiAdapter:
         cohort_requests: dict[str, int] = {}
         lowered_pattern = pattern.lower()
 
+        sample_examples: list[str] = []
+        reviewed_times: list[datetime] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -1072,6 +1074,10 @@ class RestTelemetryApiAdapter:
             message = " ".join(part for part in parts if part).strip()
             searchable_lower = message.lower()
 
+            reviewed_times.append(ts)
+            if len(sample_examples) < 3:
+                sample_examples.append(redact_sensitive_text(f"{ts.isoformat()} [{entry_cohort}] {message}"))
+
             if lowered_pattern == "*":
                 if not _is_error_log_entry(searchable_lower, level=level, http_status=http_status):
                     continue
@@ -1087,7 +1093,7 @@ class RestTelemetryApiAdapter:
                     redact_sensitive_text(f"{ts.isoformat()} [{entry_cohort}] {message}")
                 )
 
-        return _finalize_log_query_result(
+        result = _finalize_log_query_result(
             canonical=canonical,
             environment=environment,
             pattern=pattern,
@@ -1102,4 +1108,20 @@ class RestTelemetryApiAdapter:
             cohort=cohort,
             duration_ms=duration_ms,
         )
+        notes = ["Pattern '*' selects error records (HTTP 5xx, ERROR level or error messages); "
+                 "successful requests are available separately in sample_examples."
+                 if lowered_pattern == "*" else "Pattern is a case-insensitive text substring."]
+        limited = len(entries) >= self._log_limit
+        coverage = result.coverage
+        if limited:
+            span = (max(reviewed_times) - min(reviewed_times)).total_seconds() if reviewed_times else 0
+            window_seconds = max(1, (effective_end - effective_start).total_seconds())
+            coverage = min(coverage, span / window_seconds)
+            notes.append(f"API record limit reached ({self._log_limit}); this sample does not guarantee "
+                         "coverage of the requested window or the first error in that window.")
+        return result.model_copy(update={
+            "records_received": len(entries), "records_reviewed": len(reviewed_times),
+            "sample_examples": sample_examples, "result_limited": limited,
+            "coverage": round(coverage, 4), "note": " ".join(notes),
+        })
 

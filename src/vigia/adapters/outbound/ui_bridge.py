@@ -114,11 +114,12 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
             "hora": bridge_time(event.timestamp)}
     base["caso"] = bridge_case_id(case.case_id, revision)
     payload = dict(event.payload)
-    if payload.get("despliegues"):
-        payload["despliegues"] = [
-            {**r, "hora": bridge_time(datetime.fromisoformat(r["desplegado_en"]))}
-            if r.get("desplegado_en") else dict(r) for r in payload["despliegues"]
-        ]
+    for change_key in ("despliegues", "cambios"):
+        if payload.get(change_key):
+            payload[change_key] = [
+                {**r, "hora": bridge_time(datetime.fromisoformat(r.get("desplegado_en") or r["cambiado_en"]))}
+                if r.get("desplegado_en") or r.get("cambiado_en") else dict(r) for r in payload[change_key]
+            ]
     if payload.get("primera_ocurrencia_iso"):
         payload["primera_ocurrencia"] = bridge_time(datetime.fromisoformat(payload["primera_ocurrencia_iso"]))
     evidence = [{"texto": ev.observed_fact, "fuente": ev.source}
@@ -167,6 +168,8 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
         summary = f"Consulta de {tool.replace('_', ' ')} completada."
         if payload.get("status") not in {None, "ok", "no_results"}:
             summary = f"No se pudo completar la consulta: {payload['status']}."
+        elif event.tool_name == "list_changes":
+            summary = event.summary
         elif event.tool_name == "query_metrics" and payload.get("actual") is not None:
             summary = f"La métrica registra {payload['actual']} {payload['unidad']}."
         elif event.tool_name == "detect_anomaly":
@@ -177,10 +180,11 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
             payload.update(payload["despliegues"][0])
             summary = f"Se identificó el despliegue {payload['id']} de las {payload['hora']}."
         elif event.tool_name == "search_logs" and "total" in payload:
-            summary = f"Se encontraron {payload['total']} registros que coinciden con la búsqueda."
+            summary = (event.summary if payload.get("registros_revisados") is not None
+                       else f"Se encontraron {payload['total']} registros que coinciden con la búsqueda.")
         elif evidence:
             summary = f"Se obtuvieron {len(evidence)} evidencias con {tool.replace('_', ' ')}."
-        result = payload["despliegues"] if event.tool_name == "list_changes" else {
+        result = payload.get("cambios", payload.get("despliegues", [])) if event.tool_name == "list_changes" else {
             **payload, "evidencia": evidence, "detalle": event.summary}
         return [{**base, "tipo": "paso", "rol": ROLES.get(event.role, "Diagnóstico"),
                  "herramienta": tool, "args": event.sanitized_args, "resumen": summary,

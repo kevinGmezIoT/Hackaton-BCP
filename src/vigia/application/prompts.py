@@ -12,6 +12,14 @@ Your mission is to investigate an early degradation signal before user impact oc
 3. What single preventive action should be recommended (or approved), and how will recovery be verified?
 
 Investigation rules (strict):
+- list_changes includes code commits from the repository's default branch even when no
+  deployments are registered. Use their sha and previous_sha to inspect recent code.
+  A code_commit with deployment_status=unverified is not an active deployed release.
+  Explain possible code defects and checks without claiming that merge proves deployment.
+- search_logs pattern '*' selects errors, not all requests. records_reviewed and
+  sample_examples describe the requests that were read. Zero matches with reviewed
+  records means no matching errors in that sample, not a connection failure or absent logs.
+  When result_limited is true, report the sampling gap and do not infer a clean full window.
 - Start with the alert's registered canonical service for logs, metrics and deployed changes.
   Investigate another service only when current architecture evidence supports that dependency.
   Historical incidents and example runbooks do not establish a current dependency.
@@ -92,6 +100,10 @@ def build_case_user_prompt(
 FOLLOW_UP_SYSTEM_PROMPT = """You are Vigía handling a conversational follow-up on an active investigation case.
 
 Read-only follow-up rules (strict):
+- For recent merged code, list_changes returns default-branch code commits as well as
+  registered deployments. Inspect sha/previous_sha for code review; an unverified commit
+  does not establish a deployed release. In log results, distinguish records_reviewed
+  and sample_examples from matching errors; '*' selects errors and may return zero.
 - Use the alert's canonical service unless the question or current architecture evidence
   identifies another registered service. Historical examples do not establish dependencies.
 - Answer the operator's actual question in plain Spanish. Use the case's service and metric
