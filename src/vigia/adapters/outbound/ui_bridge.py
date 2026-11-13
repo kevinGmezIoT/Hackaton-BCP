@@ -162,7 +162,11 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
                      proposal.target_release_id or proposal.target_service if proposal else ""),
                  "justificacion": justification, "evidencia": evidence,
                  "proposal_id": payload["proposal_id"], "proposal_version": payload.get("proposal_version", 1),
-                 "estado": payload.get("status", "pending"), "simulada": simulated}]
+                 "estado": payload.get("status", "pending"), "simulada": simulated,
+                 "despliegue_confirmado": (not payload.get("requires_deployment_confirmation",
+                     proposal.requires_deployment_confirmation if proposal else False))
+                     if payload["action"] == "rollback_change" else None,
+                 "commit_objetivo": payload.get("target_commit_sha", proposal.target_commit_sha if proposal else None)}]
     if kind == EventType.STEP:
         tool = TOOLS.get(event.tool_name, event.tool_name or "investigar")
         summary = f"Consulta de {tool.replace('_', ' ')} completada."
@@ -193,11 +197,13 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
         verification = kind == EventType.VERIFICATION
         rejected = payload.get("decision") == "reject"
         status = payload.get("execution_status") or payload.get("status")
+        if rejected:
+            return [{**base, "id": base["id"] + "-cierre", "tipo": "mensaje",
+                     "texto": "Propuesta rechazada. No se ejecutó ninguna acción; el caso queda abierto para seguimiento.",
+                     "recuperado": False, "estado_caso": "open"}]
         if verification:
-            summary = ("Recuperación verificada." if payload.get("recovered")
-                       else "La recuperación sigue pendiente de confirmación.")
-        elif rejected:
-            summary = "La persona responsable rechazó la propuesta. El caso queda en seguimiento."
+            summary = ("Recuperación verificada con métricas posteriores a la acción." if payload.get("recovered")
+                       else "Finalizó la comprobación. La recuperación no está confirmada; el caso sigue abierto para seguimiento.")
         else:
             summary = {"executed": "Se completó la acción aprobada.",
                        "failed": "Falló la ejecución de la acción aprobada."}.get(
@@ -210,9 +216,11 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
         if simulated:
             step["simulada"] = True
         result = [step]
-        if payload.get("recovered") or rejected:
+        if verification or status in {"failed", "rejected"}:
             result.append({**base, "id": base["id"] + "-cierre", "tipo": "mensaje", "texto": summary,
-                           "recuperado": bool(payload.get("recovered")) if verification else False})
+                           "recuperado": bool(payload.get("recovered")) if verification else False,
+                           "estado_caso": payload.get("case_status", case.status.value),
+                           "simulada": simulated})
         return result
     if kind == EventType.MESSAGE:
         # An initial report must not close a case if the operator already clicked approve.

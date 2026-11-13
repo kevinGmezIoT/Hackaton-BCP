@@ -170,7 +170,7 @@ class ProposeActionInput(BaseModel):
     )
     target_service: str = Field(description="Service targeted by the proposed action.")
     target_release_id: str = Field(
-        description="Deployed release ID (e.g. 'CHG-4821') or 'none' if not release-specific."
+        description="Deployed release ID (e.g. 'CHG-4821'); when the unverified-commit demo policy is enabled use the full commit SHA from list_changes. Use 'none' if not change-specific."
     )
     hypothesis: str = Field(description="Concise root-cause hypothesis.")
     justification: str = Field(description="Evidence-backed rationale for the proposed action.")
@@ -755,6 +755,8 @@ class CaseToolKit:
                 ),
                 window=f"{result.window_start.isoformat()}..{result.window_end.isoformat()}",
                 observation_type="metrics",
+                metric_name=metric,
+                metric_value=result.current_value,
             )
             evidence_ids.append(ev.evidence_id)
             summary = (
@@ -813,6 +815,8 @@ class CaseToolKit:
                 ),
                 window=f"{result.window_start.isoformat()}..{result.window_end.isoformat()}",
                 observation_type="anomaly",
+                metric_name=metric,
+                metric_value=result.current_value,
                 comparison_result=result.projection_status,
             )
             evidence_ids.append(ev.evidence_id)
@@ -1249,6 +1253,8 @@ class CaseToolKit:
                 "status": proposal.status.value,
                 "proposal_version": proposal.version,
                 "justificacion": proposal.justification,
+                "requires_deployment_confirmation": proposal.requires_deployment_confirmation,
+                "target_commit_sha": proposal.target_commit_sha,
             },
         )
         if is_shadow:

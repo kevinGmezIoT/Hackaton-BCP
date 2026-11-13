@@ -38,6 +38,8 @@ class EvidenceRegistry:
         error_definition: str | None = None,
         comparison_result: str | None = None,
         revision_number: int | None = None,
+        metric_name: str | None = None,
+        metric_value: float | None = None,
     ) -> Evidence:
         """Append a new citable evidence item and return it."""
         evidence_id = f"EV-{len(self._case.evidence) + 1:03d}"
@@ -62,6 +64,8 @@ class EvidenceRegistry:
             error_definition=error_definition,
             comparison_result=comparison_result,
             revision_number=rev_num,
+            metric_name=metric_name,
+            metric_value=metric_value,
         )
         self._case.evidence.append(item)
         if self._case.revisions:

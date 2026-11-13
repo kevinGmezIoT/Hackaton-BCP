@@ -135,6 +135,37 @@ def serve_bridge(app):
 
 
 @pytest.mark.parametrize("vote", ["aprobar", "rechazar"])
+def test_unverified_commit_proposal_roundtrip(frontend, tmp_path, vote):
+    from test_unverified_rollback import open_case, SHA
+
+    service, case, simulation = open_case(healthy_after=True)
+    try:
+        with serve_bridge(frontend.app) as url, httpx.Client(base_url=url, timeout=5) as ui:
+            relay = BridgeRelay(service, BridgeClient(url, "integration-token"), tmp_path / "relay.db", simulated=True)
+            try:
+                relay.deliver()
+                events = ui.get("/api/caso").json()["eventos"]
+                proposal = next(e for e in events if e["tipo"] == "propuesta")
+                assert proposal["riesgo"] == "alto" and proposal["objetivo"] == SHA
+                assert proposal["despliegue_confirmado"] is False
+                assert simulation.operations == {}
+                assert ui.post("/api/aprobacion", json={"caso": case.case_id, "decision": vote,
+                    "actor": "Operador UI", "proposal_id": proposal["proposal_id"],
+                    "proposal_version": proposal["proposal_version"]}).status_code == 200
+                relay.poll()
+                relay.deliver()
+                final = ui.get("/api/caso").json()["eventos"]
+                assert final[-1]["tipo"] == "mensaje"
+                assert final[-1]["recuperado"] == (vote == "aprobar")
+                assert bool(simulation.rolled_back_releases) == (vote == "aprobar")
+                assert simulation.tickets_created == []
+            finally:
+                relay.db.close()
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("vote", ["aprobar", "rechazar"])
 def test_real_bridge_roundtrip_and_restart(frontend, transfers_workspace, tmp_path, vote):
     service, case, simulation = _run_investigator_to_proposal(transfers_workspace)
     with serve_bridge(frontend.app) as url, httpx.Client(base_url=url, timeout=5) as ui:

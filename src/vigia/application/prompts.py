@@ -38,7 +38,9 @@ Investigation rules (strict):
 - For each hypothesis, run a check capable of refuting it: use `search_logs` with `window_start` and `window_end` to compare equal-duration intervals before and after deployment (both <= cutoff), compare per-cohort error rates (`cohort_error_rates`) when cohorts exist, and check whether errors already occurred BEFORE the deployment or traffic explains them.
 - If a diff patch is truncated or needs context, read the exact file snippet at the deployed SHA using `read_snippet`.
 - Search historical incidents (bounded by cutoff) and applicable runbooks before recommending an action.
-- If errors started BEFORE the deployment, or connectors return `connector_unavailable`, `unauthorized`, or decisive telemetry gaps, DO NOT propose a rollback; explain the partial findings, gaps, and next suggested check.
+- For verified deployments, if errors started BEFORE deployment or decisive telemetry is unavailable,
+  do not propose rollback. An explicitly enabled unverified-commit demo policy below may allow
+  a human-reviewed proposal based on measured impact and a code diff, with all uncertainty disclosed.
 - When evidence is sufficient and refutation checks support it, call `propose_action` once with:
   - action, target_service, target_release_id, hypothesis, justification, evidence_ids, verification_plan, plus any contradicting_evidence_ids, gaps, exposed_services, and inferred_claims.
 - Never state that an action has already been executed; recommendations in shadow mode await human review and medium/high risk actions in assisted mode await human approval.
@@ -58,6 +60,7 @@ def build_case_user_prompt(
     *,
     mode: OperationalMode = OperationalMode.ASSISTED,
     cutoff_override: str | None = None,
+    allow_unverified_rollback: bool = False,
 ) -> str:
     """Build the initial investigation prompt for the investigator agent."""
     cutoff_str = cutoff_override or alert.effective_cutoff.isoformat()
@@ -88,6 +91,17 @@ def build_case_user_prompt(
                 f"- Service repository: `{service_config.repository}`",
                 f"- Architecture source: `{service_config.architecture.path}`",
             ]
+        )
+    if allow_unverified_rollback:
+        lines.append(
+            "\nUNVERIFIED-COMMIT DEMO POLICY ENABLED: In assisted mode, if measured latency is at or above "
+            "the impact threshold and the inspected diff explains the degradation, propose rollback_change "
+            "with target_release_id equal to the full commit SHA returned by list_changes. Cite the metrics, "
+            "code_change and code_diff evidence. Explain the causal code mechanism in the hypothesis and "
+            "explicitly disclose that resolve_release does not confirm a deployment. "
+            "Do not substitute an automatic notify_team action merely because deployment is unverified. "
+            "The backend computes high risk and waits for human approval. Execution of this unverified "
+            "target is simulated only; never claim a real rollback or recovery without measured verification."
         )
     lines.append(
         "\nUse the tools to verify the anomaly and projection, trace dependencies, resolve active releases, "

@@ -292,7 +292,7 @@ def test_rollback_rejects_placeholder_release_id(
     assert sim_state.rolled_back_releases == set()
 
 
-def test_reject_creates_single_preventive_ticket_without_rollback_and_keeps_case_open(
+def test_reject_has_no_external_effects_is_idempotent_and_keeps_case_open(
     transfers_workspace: TransfersWorkspace,
 ) -> None:
     case_service, case, sim_state = _run_investigator_to_proposal(transfers_workspace)
@@ -307,7 +307,9 @@ def test_reject_creates_single_preventive_ticket_without_rollback_and_keeps_case
     )
 
     assert sim_state.rolled_back_releases == set()
-    assert len(sim_state.tickets_created) == 1
+    assert sim_state.tickets_created == []
+    assert sim_state.operations == {}
+    assert updated.execution.status == ProposalStatus.REJECTED
     assert updated.proposal.status == ProposalStatus.REJECTED
     assert updated.status == CaseStatus.OPEN
 
@@ -318,7 +320,7 @@ def test_reject_creates_single_preventive_ticket_without_rollback_and_keeps_case
         decision=DecisionChoice.REJECT,
         comment="Need traffic check before rollback.",
     )
-    assert len(sim_state.tickets_created) == 1
+    assert sim_state.tickets_created == []
 
 
 def test_missing_post_action_metric_keeps_case_open(

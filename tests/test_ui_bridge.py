@@ -100,7 +100,7 @@ def test_bridge_delivers_retries_waits_and_closes(transfers_workspace, tmp_path,
             assert not votes
             messages = list(received.values())
             assert messages[-1]["tipo"] == "mensaje"
-            assert any(m.get("rol") == "Acción" and m["simulada"] for m in messages)
+            assert any(m.get("rol") == "Acción" and m["simulada"] for m in messages) == (vote == "aprobar")
             assert ("CHG-4821" in state.rolled_back_releases) == (vote == "aprobar")
             if vote == "aprobar":
                 assert messages[-2]["herramienta"] == "verificar_recuperacion"

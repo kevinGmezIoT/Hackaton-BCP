@@ -89,6 +89,7 @@ class InvestigatorAgent:
             service_config,
             mode=case.mode,
             cutoff_override=active_cutoff,
+            allow_unverified_rollback=deps.approvals.allow_unverified_rollback,
         )
         result = agent.invoke(
             {"messages": [HumanMessage(content=user_prompt)]},

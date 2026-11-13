@@ -33,6 +33,8 @@ class SimulationState:
 class SimulatedActionExecutor:
     """Simulates preventive action execution and pipeline operation reconciliation."""
 
+    is_simulated = True
+
     def __init__(self, state: SimulationState | None = None) -> None:
         self.state = state or SimulationState()
         self._ticket_seq = 1000

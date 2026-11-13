@@ -61,6 +61,7 @@ class PilotRuntimeConfig:
     max_tool_calls: int = 18
     clock: Callable[[], datetime] | None = None
     strict_rollback_validation: bool = True
+    allow_unverified_rollback: bool = False
 
 
 def build_case_service(
@@ -76,6 +77,7 @@ def build_case_service(
     db_path: Path | str = ":memory:",
     mode: OperationalMode = OperationalMode.ASSISTED,
     strict_rollback_validation: bool = False,
+    allow_unverified_rollback: bool = False,
 ) -> tuple[CaseService, SimulationState, JsonlAuditSinkAdapter]:
     """Wire local file/Git adapters into a ready-to-run CaseService (Demo profile)."""
     state = simulation_state or SimulationState()
@@ -111,6 +113,7 @@ def build_case_service(
         catalog=catalog,
         mode=mode,
         strict_rollback_validation=strict_rollback_validation,
+        allow_unverified_rollback=allow_unverified_rollback,
     )
     audit = JsonlAuditSinkAdapter(audit_path)
     case_store = SqliteCaseStoreAdapter(db_path)
@@ -168,6 +171,7 @@ def build_pilot_case_service(
             db_path=config.db_path,
             mode=config.mode,
             strict_rollback_validation=config.strict_rollback_validation,
+            allow_unverified_rollback=config.allow_unverified_rollback,
         )
 
     base_dir = config.fixtures_dir or Path(".")
@@ -251,6 +255,7 @@ def build_pilot_case_service(
         catalog=catalog,
         mode=config.mode,
         strict_rollback_validation=config.strict_rollback_validation,
+        allow_unverified_rollback=config.allow_unverified_rollback,
     )
     audit = JsonlAuditSinkAdapter(config.audit_path)
     case_store = SqliteCaseStoreAdapter(config.db_path)

@@ -359,6 +359,7 @@ def test_runtime_wires_rest_telemetry_api_from_env(
 
     monkeypatch.setenv("VIGIA_METRICS_API_URL", "http://10.233.43.117:8010/api/metricas")
     monkeypatch.setenv("VIGIA_LOGS_API_URL", "http://10.233.43.117:8010/api/logs")
+    monkeypatch.setenv("VIGIA_ALLOW_UNVERIFIED_ROLLBACK", "true")
     args = argparse.Namespace(
         fixtures_dir=str(transfers_workspace.fixtures_dir),
         catalog=None,
@@ -380,6 +381,7 @@ def test_runtime_wires_rest_telemetry_api_from_env(
     )
     assert cfg.metrics_api_url == "http://10.233.43.117:8010/api/metricas"
     assert cfg.logs_api_url == "http://10.233.43.117:8010/api/logs"
+    assert cfg.allow_unverified_rollback is True
     service, _, _ = build_pilot_case_service(cfg, model="vigia-unused")
     try:
         assert isinstance(service._deps.telemetry, RestTelemetryApiAdapter)

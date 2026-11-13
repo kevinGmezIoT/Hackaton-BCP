@@ -569,6 +569,8 @@ class Evidence(BaseModel):
     error_definition: str | None = None
     comparison_result: str | None = None
     revision_number: int = 1
+    metric_name: str | None = None
+    metric_value: float | None = None
 
 
 class Finding(BaseModel):
@@ -604,6 +606,8 @@ class ActionProposal(BaseModel):
     revision_number: int = 1
     version: int = 1
     created_at: datetime
+    requires_deployment_confirmation: bool = False
+    target_commit_sha: str | None = None
 
 
 class ProposalReview(BaseModel):

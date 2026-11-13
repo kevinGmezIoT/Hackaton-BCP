@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import re
 from datetime import datetime, timezone
 
 from vigia.application.evidence_registry import EvidenceRegistry
@@ -173,12 +175,14 @@ class ApprovalService:
         catalog: ServiceCatalogPort | None = None,
         mode: OperationalMode = OperationalMode.ASSISTED,
         strict_rollback_validation: bool = False,
+        allow_unverified_rollback: bool = False,
     ) -> None:
         self._release_source = release_source
         self._executor = executor
         self._catalog = catalog
         self._mode = mode
         self._strict_rollback_validation = strict_rollback_validation
+        self.allow_unverified_rollback = allow_unverified_rollback
 
     def _effective_mode(self, case: CaseRecord) -> OperationalMode:
         return case.mode or self._mode
@@ -234,19 +238,38 @@ class ApprovalService:
         if finding.contradicting_evidence_ids:
             registry.validate_citations(finding.contradicting_evidence_ids)
 
+        unverified_sha = None
         if action == ActionType.ROLLBACK_CHANGE:
-            self._ensure_concrete_active_release(
-                target_service=target_service,
-                environment=case.alert.environment,
-                target_release_id=target_release_id,
-                at_time=self._current_cutoff(case),
-            )
-            self._validate_rollback_evidence(
-                case=case,
-                cited_evidence=registry.get_many(all_cited),
-                target_service=target_service,
-                target_release_id=target_release_id,
-            )
+            try:
+                self._ensure_concrete_active_release(
+                    target_service=target_service, environment=case.alert.environment,
+                    target_release_id=target_release_id, at_time=self._current_cutoff(case),
+                )
+            except InactiveReleaseError:
+                if not self.allow_unverified_rollback:
+                    raise
+                unverified_sha = self._validate_unverified_rollback(
+                    case, target_service, target_release_id, registry.get_many(all_cited),
+                )
+            if unverified_sha is None:
+                self._validate_rollback_evidence(
+                    case=case, cited_evidence=registry.get_many(all_cited),
+                    target_service=target_service, target_release_id=target_release_id,
+                )
+            else:
+                uncertainty = ("Despliegue no confirmado. Se solicita aprobación humana para revisar "
+                               f"la reversión del commit {unverified_sha}; no se afirma que esté activo.")
+                finding = finding.model_copy(deep=True)
+                finding.gaps = list(dict.fromkeys([*finding.gaps, uncertainty]))
+                justification = f"{uncertainty} {justification}"
+                ev = registry.record(
+                    service=target_service, environment=case.alert.environment,
+                    observed_at=self._current_cutoff(case), source="release_source",
+                    reproducible_reference=f"unverified-commit:{unverified_sha}",
+                    observed_fact=uncertainty, revision=unverified_sha,
+                    observation_type="deployment_uncertainty", comparison_result="undeployed_candidate",
+                )
+                all_cited.append(ev.evidence_id)
 
         risk_level = compute_risk_level(action)
         timestamp = now or datetime.now(timezone.utc)
@@ -273,6 +296,8 @@ class ApprovalService:
             revision_number=rev_num,
             version=next_version,
             created_at=timestamp,
+            requires_deployment_confirmation=unverified_sha is not None,
+            target_commit_sha=unverified_sha,
         )
         case.proposal = proposal
         if case.revisions:
@@ -299,6 +324,64 @@ class ApprovalService:
             case.status = CaseStatus.AWAITING_APPROVAL
         upsert_proposal_history(case, proposal, outcome="initial", updated_at=timestamp)
         return proposal, False
+
+    def _validate_unverified_rollback(
+        self, case: CaseRecord, target_service: str, target_id: str, cited: list[Evidence],
+    ) -> str:
+        """Demo review gate: measured impact and citable diff of a known repository commit."""
+        cfg = self._catalog.get_service(target_service) if self._catalog else None
+        if cfg is None or cfg.environment.lower() != case.alert.environment.lower():
+            raise InsufficientRollbackEvidenceError("Unverified rollback requires a registered service and environment.")
+        if case.mode != OperationalMode.ASSISTED:
+            raise InsufficientRollbackEvidenceError("Unverified rollback demo policy requires assisted mode.")
+        prefix = target_id.removeprefix("COMMIT-").lower()
+        if not re.fullmatch(r"[0-9a-f]{7,40}", prefix):
+            raise InsufficientRollbackEvidenceError("Use the known commit SHA or COMMIT-<sha> as the unverified rollback target.")
+        current = [ev for ev in cited if ev.revision_number == self._current_revision_number(case)
+                   and ev.environment == case.alert.environment and ev.observed_at <= self._current_cutoff(case)]
+        known_shas = {ev.revision for ev in current if ev.source == "code_change"
+                      and ev.service == target_service and ev.revision
+                      and re.fullmatch(r"[0-9a-fA-F]{40}", ev.revision)
+                      and ev.revision.lower().startswith(prefix)
+                      and ev.reproducible_reference.startswith(cfg.repository + ":")}
+        if len(known_shas) != 1:
+            raise InsufficientRollbackEvidenceError("Cite one unambiguous commit returned by list_changes for this service.")
+        sha = next(iter(known_shas))
+        if not any(ev.observation_type == "code_diff" and ev.source in {"git_diff", "git_diff_undeployed"}
+                   and ev.revision == sha and ev.service == cfg.repository for ev in current):
+            raise InsufficientRollbackEvidenceError("Cite the actual code diff at the target commit SHA.")
+        symptom_cfg = self._catalog.get_service(case.alert.service)
+        threshold = case.alert.threshold_value if case.alert.threshold_value is not None else (
+            symptom_cfg.threshold_ms if symptom_cfg else 800.0)
+        measured = [ev for ev in current if ev.service == case.alert.service
+                    and ev.source in {"metrics", "analytics_anomaly"}
+                    and ev.metric_name == case.alert.metric and ev.metric_value is not None
+                    and math.isfinite(ev.metric_value)]
+        if not measured or measured[-1].metric_value < threshold:
+            raise InsufficientRollbackEvidenceError("Cite measured latency at or above the impact threshold before requesting this demo rollback.")
+        if any(ev.service == target_service and ev.comparison_result == "pre_deploy_errors_detected"
+               for ev in case.evidence):
+            raise InsufficientRollbackEvidenceError("Existing evidence contradicts deployment causality: errors predate the deployment.")
+        return sha
+
+    def _ensure_execution_target(self, case: CaseRecord, at_time: datetime) -> None:
+        proposal = case.proposal
+        assert proposal is not None
+        if proposal.requires_deployment_confirmation:
+            if not self.allow_unverified_rollback or not getattr(self._executor, "is_simulated", False):
+                raise InactiveReleaseError("An unverified commit may only execute with the explicit demo policy and a simulated executor.")
+            sha = self._validate_unverified_rollback(
+                case, proposal.target_service, proposal.target_release_id,
+                EvidenceRegistry(case).get_many(proposal.evidence_ids),
+            )
+            if sha != proposal.target_commit_sha:
+                raise InactiveReleaseError("The approved commit does not match the proposal target.")
+            return
+        if proposal.action == ActionType.ROLLBACK_CHANGE or proposal.target_release_id.strip().lower() not in _PLACEHOLDER_RELEASE_IDS:
+            self._ensure_concrete_active_release(
+                target_service=proposal.target_service, environment=case.alert.environment,
+                target_release_id=proposal.target_release_id, at_time=at_time,
+            )
 
     def _validate_rollback_evidence(
         self,
@@ -513,22 +596,14 @@ class ApprovalService:
         timestamp = now or datetime.now(timezone.utc)
         op_key: str | None = None
         if decision == DecisionChoice.APPROVE:
-            if proposal.action == ActionType.ROLLBACK_CHANGE or (
-                proposal.target_release_id.strip().lower() not in _PLACEHOLDER_RELEASE_IDS
-            ):
-                self._ensure_concrete_active_release(
-                    target_service=proposal.target_service,
-                    environment=case.alert.environment,
-                    target_release_id=proposal.target_release_id,
-                    at_time=timestamp,
-                )
+            self._ensure_execution_target(case, timestamp)
             proposal.status = ProposalStatus.APPROVED
             case.status = CaseStatus.OBSERVING
             op_key = f"op:{case.case_id}:{proposal.proposal_id}:{proposal.target_release_id}"
         else:
             proposal.status = ProposalStatus.REJECTED
             case.status = CaseStatus.OPEN
-            op_key = f"ticket:{case.case_id}:{proposal.proposal_id}:{effective_key}"
+            op_key = f"reject:{case.case_id}:{proposal.proposal_id}:{effective_key}"
 
         human_decision = HumanDecision(
             case_id=case.case_id,
@@ -564,15 +639,7 @@ class ApprovalService:
         assert proposal is not None
         op: ExternalOperationRecord | None = None
         if decision == DecisionChoice.APPROVE:
-            self._ensure_concrete_active_release(
-                target_service=proposal.target_service,
-                environment=case.alert.environment,
-                target_release_id=proposal.target_release_id,
-                at_time=timestamp,
-            ) if (
-                proposal.action == ActionType.ROLLBACK_CHANGE
-                or proposal.target_release_id.strip().lower() not in _PLACEHOLDER_RELEASE_IDS
-            ) else None
+            self._ensure_execution_target(case, timestamp)
             if hasattr(self._executor, "dispatch_operation"):
                 op = self._executor.dispatch_operation(
                     case_id=case.case_id,
@@ -614,11 +681,11 @@ class ApprovalService:
                 )
         else:
             proposal.status = ProposalStatus.REJECTED
-            execution = self._executor.create_preventive_ticket(
-                case_id=case.case_id,
-                proposal=proposal,
-                actor=actor,
-                reason=comment or "Human rejected proposed action; preventive ticket created.",
+            execution = ExecutionResult(
+                proposal_id=proposal.proposal_id, action=proposal.action,
+                status=ProposalStatus.REJECTED,
+                detail="Propuesta rechazada por la persona responsable. No se ejecutó ninguna acción.",
+                executed_at=timestamp,
             )
             case.status = CaseStatus.OPEN
 

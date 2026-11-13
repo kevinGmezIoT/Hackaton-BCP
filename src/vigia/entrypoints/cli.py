@@ -472,6 +472,7 @@ def _build_runtime_config(
         github_api_url=github_api_url,
         github_service_repos=github_repos,
         strict_rollback_validation=(profile == RuntimeProfile.PILOT),
+        allow_unverified_rollback=os.environ.get("VIGIA_ALLOW_UNVERIFIED_ROLLBACK", "false").lower() in {"true", "1", "yes"},
     )
     return cfg, base_sha, deployed_sha
 
