@@ -1,5 +1,7 @@
 # Vigía y FrontendHackatonCIO en servidores separados
 
+La criticidad del incidente se comunica separada del riesgo de la acción. En `detectar_anomalia.resultado`, `criticidad=alta`, `impacto_actual=true` y `minutos_para_cruce=0` indican una medición que ya iguala o supera el umbral, incluso con meseta, tendencia descendente, z-score pequeño o pocas muestras. El estado de proyección es `threshold_exceeded`: el impacto ya fue observado y no depende de una extrapolación. La ausencia de muestras mantiene la latencia desconocida. El mensaje final conserva el diagnóstico completo y ante métricas sobre el umbral comienza con «Servicio degradado — criticidad alta», aunque no haya un rollback nuevo que proponer. La UI original no consume estos campos para su insignia de estado; el resumen y el texto del agente sí expresan la degradación sin modificar el frontend. Un revert en GitHub o respuestas HTTP 200 no prueban recuperación ni identifican la versión cargada en el servidor local.
+
 El frontend y su puente conservan el contrato de `FrontendHackatonCIO/api/README.md`. Las adaptaciones viven en Vigía. El navegador accede al servidor del frontend. Ese servidor recibe eventos del agente y hace las llamadas opcionales de chat e investigación hacia el servidor de Vigía.
 
 ## Configuración de las dos laptops

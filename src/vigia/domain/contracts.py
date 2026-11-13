@@ -480,9 +480,11 @@ class AnomalyReport(BaseModel):
     window_end: datetime
     reproducible_query: str
     is_anomalous: bool = False
+    impact_detected: bool = False
+    severity: str = "unknown"
     z_score: float = 0.0
     baseline_mean: float = 0.0
-    current_value: float = 0.0
+    current_value: float | None = None
     threshold: float = 800.0
     slope_per_minute: float = 0.0
     projected_minutes_to_threshold: float | None = None

@@ -66,6 +66,8 @@ def compute_anomaly_and_projection(
 ) -> AnomalyReport:
     """Reusable anomaly detection and threshold projection across CSV and HTTP series."""
     if series.status != ConnectorStatus.OK or len(series.points) < 3:
+        measured = series.points[-1].value if series.status == ConnectorStatus.OK and series.points else None
+        crossed = measured is not None and measured >= threshold
         return AnomalyReport(
             status=series.status,
             service=series.service,
@@ -75,7 +77,11 @@ def compute_anomaly_and_projection(
             window_end=cutoff_at,
             reproducible_query=series.reproducible_query,
             threshold=threshold,
-            projection_status="indeterminate",
+            current_value=measured,
+            is_anomalous=crossed, impact_detected=crossed,
+            severity="high" if crossed else "unknown",
+            projected_minutes_to_threshold=0.0 if crossed else None,
+            projection_status="threshold_exceeded" if crossed else "indeterminate",
             request_volume=series.request_volume,
             coverage=series.coverage,
             note=series.note or "Insufficient points for anomaly calculation.",
@@ -109,7 +115,10 @@ def compute_anomaly_and_projection(
     projection_status = "not_applicable"
     note = series.note
 
-    if is_anomalous:
+    if current_val >= threshold:
+        projected_minutes = 0.0
+        projection_status = "threshold_exceeded"
+    elif is_anomalous:
         if trend_unstable or slope <= 0.0:
             projection_status = "indeterminate"
             if not note:
@@ -130,6 +139,8 @@ def compute_anomaly_and_projection(
         window_end=cutoff_at,
         reproducible_query=series.reproducible_query,
         is_anomalous=is_anomalous,
+        impact_detected=current_val >= threshold,
+        severity="high" if current_val >= threshold else "medium" if is_anomalous else "low",
         z_score=round(z_score, 2),
         baseline_mean=round(mean_val, 2),
         current_value=current_val,

@@ -12,6 +12,12 @@ Your mission is to investigate an early degradation signal before user impact oc
 3. What single preventive action should be recommended (or approved), and how will recovery be verified?
 
 Investigation rules (strict):
+- Measured latency at or above the impact threshold is current degradation even if
+  the trend is flat, z-score is small, HTTP responses are 200 or no further rollback is available.
+  An unavailable projection does not mean healthy. A repository revert proves neither
+  recovery nor which version is running locally. If pull/restart is already confirmed by
+  the operator, investigate active configuration, code/version identity, traffic and
+  measurement freshness; never assert that the operator failed to pull as a fact.
 - list_changes includes code commits from the repository's default branch even when no
   deployments are registered. Use their sha and previous_sha to inspect recent code.
   A code_commit with deployment_status=unverified is not an active deployed release.
@@ -122,6 +128,8 @@ def build_case_user_prompt(
 FOLLOW_UP_SYSTEM_PROMPT = """You are Vigía handling a conversational follow-up on an active investigation case.
 
 Read-only follow-up rules (strict):
+- A flat latency plateau above the threshold is persistent degradation. Never interpret
+  an unknown projection, HTTP 200 or an already-merged revert as proof of recovery.
 - For recent merged code, list_changes returns default-branch code commits as well as
   registered deployments. Inspect sha/previous_sha for code review; an unverified commit
   does not establish a deployed release. In log results, distinguish records_reviewed

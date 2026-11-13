@@ -99,6 +99,18 @@ class InvestigatorAgent:
 
         messages = result.get("messages", [])
         final_text = _extract_message_text(messages[-1]) if messages else ""
+        revision = case.revisions[-1].revision_number if case.revisions else 1
+        readings = [e for e in case.evidence if e.revision_number == revision
+                    and e.service == case.alert.service and e.metric_name == case.alert.metric
+                    and e.metric_value is not None]
+        threshold = case.alert.threshold_value if case.alert.threshold_value is not None else (
+            service_config.threshold_ms if service_config else 800.0)
+        impact = bool(readings and readings[-1].metric_value >= threshold)
+        if impact:
+            final_text = (f"**Servicio degradado — criticidad alta.** {case.alert.metric}: "
+                          f"{readings[-1].metric_value} ms, sobre el umbral de {threshold} ms "
+                          f"[{readings[-1].evidence_id}]. No hay recuperación confirmada. "
+                          "Una latencia estable sobre el umbral sigue siendo degradación.\n\n" + final_text)
         case.final_summary = final_text
         now = datetime.now(timezone.utc)
         case.updated_at = now
@@ -136,9 +148,10 @@ class InvestigatorAgent:
             case_id=case.case_id,
             timestamp=now,
             role="Investigator",
-            summary=final_text[:300] if final_text else "Investigation turn completed.",
+            summary=final_text if final_text else "Investigation turn completed.",
             references=[ev.evidence_id for ev in case.evidence],
-            payload={"revision_number": active_rev, "case_status": case.status.value},
+            payload={"revision_number": active_rev, "case_status": case.status.value,
+                     "impacto_actual": impact, "criticidad": "alta" if impact else "indeterminada"},
         )
         case.events.append(event)
         if deps.case_store is not None:

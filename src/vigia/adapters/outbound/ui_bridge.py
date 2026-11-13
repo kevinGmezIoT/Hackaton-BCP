@@ -185,7 +185,9 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
             summary = f"La métrica registra {payload['actual']} {payload['unidad']}."
         elif event.tool_name == "detect_anomaly":
             margin = payload.get("minutos_para_cruce")
-            summary = (f"Margen estimado de {margin} minutos hasta el umbral." if margin is not None
+            summary = (f"Impacto actual: latencia de {payload['actual']} ms sobre el umbral de {payload['umbral']} ms. Criticidad alta."
+                       if payload.get("impacto_actual") else
+                       f"Margen estimado de {margin} minutos hasta el umbral." if margin is not None
                        else "La señal no permite proyectar un tiempo hasta el impacto.")
         elif payload.get("despliegues"):
             payload.update(payload["despliegues"][0])
@@ -239,6 +241,8 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
         if not payload.get("final") and any(e.event_type == EventType.PROPOSAL and e.sequence_id < event.sequence_id for e in case.events):
             return []
         return [{**base, "tipo": "mensaje", "texto": event.summary,
+                 **({"criticidad": payload["criticidad"], "impacto_actual": payload.get("impacto_actual")}
+                    if "criticidad" in payload else {}),
                  **({"recuperado": False, "estado_caso": payload.get("case_status")} if payload.get("final") else {})}]
     return []
 
