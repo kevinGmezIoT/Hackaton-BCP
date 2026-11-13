@@ -57,12 +57,14 @@ class Github:
     def __call__(self, method, path, body=None, params=None):
         if method == "GET" and path == "/repos/bank/account":
             return 200, {"default_branch": "main"}
+        if method == "GET" and "/git/ref/heads/" in path:
+            return 200, {"object": {"sha": git(self.remote, "rev-parse", "main")}}
         if method == "GET" and path.endswith("/pulls"):
             return 200, [self.pr] if self.pr else []
         if method == "POST" and path.endswith("/pulls"):
             self.create_count += 1
             head = git(self.remote, "rev-parse", "refs/heads/" + body["head"])
-            self.pr = {"number": 1, "html_url": "https://github.test/bank/account/pull/1",
+            self.pr = {"number": self.create_count, "html_url": f"https://github.test/bank/account/pull/{self.create_count}",
                        "head": {"sha": head, "ref": body["head"], "repo": {"full_name": "bank/account"}},
                        "base": {"ref": "main"}, "merged": False}
             if self.change_head:
@@ -78,7 +80,7 @@ class Github:
             if self.lose_merge_response:
                 raise TimeoutError("lost response")
             return 200, {"merged": True, "sha": body["sha"]}
-        if method == "GET" and path.endswith("/pulls/1"):
+        if method == "GET" and self.pr and path.endswith(f"/pulls/{self.pr['number']}"):
             return 200, self.pr
         raise AssertionError((method, path))
 
@@ -184,3 +186,56 @@ def test_production_git_environment_keeps_credentials_out_of_arguments(tmp_path)
         {"consulta_estado_cuenta": "main"}, token="test-secret", api_url="https://github.test",
         git_url="https://github.test", work_dir=tmp_path / "work", journal_path=tmp_path / "ops.db")
     assert ex._git(["rev-parse", "HEAD"], src, date=datetime.now(timezone.utc).isoformat())
+
+
+def test_second_case_same_commit_is_blocked_before_clone_with_legacy_journal(tmp_path):
+    _, root, remote, sha = setup_repo(tmp_path)
+    github = Github(remote)
+    ex = executor(tmp_path, root, github)
+    first = dispatch(ex, proposal(sha))
+    data = ex._load(first.operation_id)
+    data.pop("target_sha")  # The first live revert was recorded before this field existed.
+    ex._save(data)
+    ex.run_git = lambda *args, **kwargs: pytest.fail("The duplicate should stop before cloning")
+    p = proposal(sha)
+    p.proposal_id, p.case_id = "PROP-2", "CASE-2"
+    result = ex.dispatch_operation(case_id=p.case_id, environment="production", proposal=p, operation_key="vote-2")
+    assert result.status == OperationStatus.FAILED
+    assert "ya fue revertido" in result.detail and "/pull/1" in result.detail
+    assert github.create_count == github.merges == 1
+
+
+def test_already_reverted_code_with_later_unrelated_commit_has_clear_no_change_result(tmp_path):
+    src, root, remote, sha = setup_repo(tmp_path)
+    github = Github(remote)
+    ex = executor(tmp_path, root, github)
+    dispatch(ex, proposal(sha))
+    git(src, "pull", "--ff-only", str(remote), "main")
+    (src / "new-unrelated.txt").write_text("preserve this too")
+    git(src, "add", ".")
+    git(src, "commit", "-m", "Unrelated after revert")
+    git(src, "push", str(remote), "main")
+    before = git(remote, "rev-parse", "main")
+    result = ex.dispatch_operation(case_id="CASE-2", environment="production", proposal=proposal(sha), operation_key="vote-2")
+    assert result.status == OperationStatus.FAILED
+    assert "no produce cambios" in result.detail and "No se creó un commit ni un PR" in result.detail
+    assert github.create_count == 1 and github.merges == 1
+    assert git(remote, "rev-parse", "main") == before
+
+
+def test_new_fault_commit_after_first_revert_can_be_reverted_in_second_case(tmp_path):
+    src, root, remote, sha = setup_repo(tmp_path)
+    github = Github(remote)
+    ex = executor(tmp_path, root, github)
+    dispatch(ex, proposal(sha))
+    git(src, "pull", "--ff-only", str(remote), "main")
+    (src / "app.py").write_text("progressive_delay(); return fast()\n")
+    git(src, "commit", "-am", "New HU restores delay")
+    new_sha = git(src, "rev-parse", "HEAD")
+    git(src, "push", str(remote), "main")
+    p = proposal(new_sha)
+    p.proposal_id, p.case_id = "PROP-2", "CASE-2"
+    result = ex.dispatch_operation(case_id=p.case_id, environment="production", proposal=p, operation_key="vote-2")
+    assert result.status == OperationStatus.EXECUTED
+    assert github.create_count == github.merges == 2
+    assert git(remote, "show", "main:app.py") == "return fast()"

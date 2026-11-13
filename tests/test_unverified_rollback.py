@@ -142,6 +142,26 @@ def test_old_simulated_proposal_cannot_become_a_real_repository_write():
         service.close()
 
 
+def test_already_reverted_target_is_blocked_before_new_ui_proposal():
+    from types import SimpleNamespace
+    import yaml
+    from vigia.adapters.outbound.git_revert import RevertError
+    repo = yaml.safe_load((ROOT / "config/services.yaml").read_text())["services"][0]["repository"]
+
+    def preflight(*args):
+        raise RevertError("El commit ya fue revertido en PR #7; revise git pull del servidor local.")
+
+    executor = SimpleNamespace(execution_mode="github_revert", is_simulated=False,
+        target_spec=lambda _: (repo, "main"), ensure_target_not_already_reverted=preflight)
+    service, case, _ = open_case(executor=executor)
+    try:
+        assert case.proposal is None
+        assert any("ya fue revertido" in e.summary for e in case.events)
+        assert not any(m["tipo"] == "propuesta" for e in case.events for m in bridge_events(case, e, False))
+    finally:
+        service.close()
+
+
 def test_repository_and_branch_are_frozen_in_real_revert_proposal():
     from types import SimpleNamespace
     import yaml

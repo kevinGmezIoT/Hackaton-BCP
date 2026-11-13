@@ -135,3 +135,16 @@ def test_successful_request_logs_are_visible_without_counting_them_as_errors():
     assert "100" in message["resumen"] and "0 errores" in message["resumen"]
     assert len(message["resultado"]["muestra_registros"]) == 3
     assert message["resultado"]["primera_ocurrencia"] is None
+
+
+def test_completed_revert_is_visible_to_model_and_ui():
+    adapter = source(lambda url, params, headers: (200, []) if url.endswith("/deployments") else (200, [commit()]))
+    case, tools = toolkit(adapter)
+    reference = "https://github.test/bank/account/pull/7"
+    tools._deps.approvals = SimpleNamespace(completed_code_reverts=lambda service, at_time: {
+        SHA: {"reference": reference, "base": "main"}})
+    output = json.loads(tools.list_changes("consulta_estado_cuenta", 24))
+    assert output["changes"][0]["prior_revert_reference"] == reference
+    assert reference in case.evidence[0].observed_fact
+    message = bridge_events(case, case.events[-1], True)[0]
+    assert message["resultado"][0]["prior_revert_reference"] == reference

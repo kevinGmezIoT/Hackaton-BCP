@@ -442,6 +442,8 @@ class CaseToolKit:
         env = self._case.alert.environment
         cutoff = self._current_cutoff()
         result = self._deps.releases.list_recent_changes(canonical, env, hours, cutoff)
+        lookup = getattr(getattr(self._deps, "approvals", None), "completed_code_reverts", None)
+        prior_reverts = lookup(canonical, at_time=cutoff) if callable(lookup) else {}
 
         evidence_ids: list[str] = []
         for rel in result.releases:
@@ -463,11 +465,15 @@ class CaseToolKit:
             evidence_ids.append(ev.evidence_id)
 
         for change in result.code_changes:
+            prior = prior_reverts.get(change.sha.lower(), {})
             ev = self._registry.record(
                 service=canonical, environment=env, observed_at=cutoff,
                 source="code_change", reproducible_reference=f"{change.repository}:{change.sha}",
                 observed_fact=(f"Code commit {change.sha} in the default branch of {change.repository} "
-                               f"at {change.changed_at.isoformat()}: {change.summary}. Deployment unverified."),
+                               f"at {change.changed_at.isoformat()}: {change.summary}. Deployment unverified."
+                               + (f" Prior repository revert: {prior['reference']} on {prior.get('base')}; "
+                                  "check git pull and local server reload before repeating rollback."
+                                  if prior.get("reference") else "")),
                 revision=change.sha, window=f"last_{hours}h_until_{cutoff.isoformat()}",
                 observation_type="code_change", comparison_result="undeployed_candidate",
             )
@@ -494,7 +500,9 @@ class CaseToolKit:
             {"id": f"COMMIT-{c.sha[:12]}", "hora": c.changed_at.strftime("%H:%M:%S"),
              "cambiado_en": c.changed_at.isoformat(), "tipo": "codigo", "sha": c.sha,
              "previous_sha": c.previous_sha, "servicio": c.service,
-             "descripcion": c.summary, "deployment_status": c.deployment_status}
+             "descripcion": c.summary, "deployment_status": c.deployment_status,
+             "prior_revert_reference": prior_reverts.get(c.sha.lower(), {}).get("reference"),
+             "prior_revert_base": prior_reverts.get(c.sha.lower(), {}).get("base")}
             for c in result.code_changes
         ]
         self._audit_and_emit(
@@ -513,7 +521,10 @@ class CaseToolKit:
                 "evidence_ids": evidence_ids,
                 "changes": ([{**r.model_dump(mode="json"), "change_type": "deployment"}
                              for r in result.releases]
-                            + [c.model_dump(mode="json") for c in result.code_changes]),
+                            + [{**c.model_dump(mode="json"),
+                                "prior_revert_reference": prior_reverts.get(c.sha.lower(), {}).get("reference"),
+                                "prior_revert_base": prior_reverts.get(c.sha.lower(), {}).get("base")}
+                               for c in result.code_changes]),
                 "note": result.note,
             }
         )

@@ -198,6 +198,14 @@ class ApprovalService:
         except (OSError, ValueError, RuntimeError) as exc:
             raise InactiveReleaseError(f"No se pudo validar el destino Git configurado: {exc}") from exc
 
+    def completed_code_reverts(self, service: str, at_time: datetime | None = None) -> dict:
+        lookup = getattr(self._executor, "completed_reverts", None)
+        result = lookup(service) if callable(lookup) else {}
+        if at_time is not None:
+            result = {sha: item for sha, item in result.items() if item.get("completed_at")
+                      and datetime.fromisoformat(item["completed_at"]) <= at_time}
+        return result
+
     def _effective_mode(self, case: CaseRecord) -> OperationalMode:
         return case.mode or self._mode
 
@@ -306,6 +314,12 @@ class ApprovalService:
                 target_sha = next((r.deployed_sha for r in active.releases if r.release_id == target_release_id), None)
             if not target_sha or not re.fullmatch(r"[0-9a-fA-F]{40}", target_sha):
                 raise InsufficientRollbackEvidenceError("GitHub revert requires the full target commit SHA.")
+            preflight = getattr(self._executor, "ensure_target_not_already_reverted", None)
+            if callable(preflight):
+                try:
+                    preflight(target_service, target_sha, target_repo, target_branch)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise InactiveReleaseError(str(exc)) from exc
             justification = (f"Se propone crear e integrar un commit de revert en {target_repo}:{target_branch}. "
                              "Después se requiere git pull y recarga manual del servidor local. " + justification)
 

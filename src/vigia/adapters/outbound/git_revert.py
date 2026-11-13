@@ -103,7 +103,8 @@ class GitHubRevertExecutor:
                                 text=True, timeout=120, check=False)
         if result.returncode:
             # Git output may contain credentials configured by a local credential helper.
-            raise RevertError(f"Git falló en {args[0]}; revise permisos, conflictos y el SHA aprobado.")
+            command = next((a for a in args if a in {"clone", "commit", "revert", "push", "checkout", "merge-base"}), args[0])
+            raise RevertError(f"Git falló en {command} (código {result.returncode}); revise permisos, conflictos y el SHA aprobado.")
         return result.stdout.strip()
 
     def _save(self, data):
@@ -115,6 +116,38 @@ class GitHubRevertExecutor:
         with sqlite3.connect(self.journal) as db:
             row = db.execute("SELECT payload FROM git_reverts WHERE id=?", (operation_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def completed_reverts(self, service, *, base=None):
+        """Historical reversions, for diagnosis; not proof that the local server was deployed."""
+        repo = self.repositories.get(service)
+        result = {}
+        with self.lock, sqlite3.connect(self.journal) as db:
+            rows = db.execute("SELECT payload FROM git_reverts ORDER BY rowid DESC").fetchall()
+        for (raw,) in rows:
+            data = json.loads(raw)
+            record = data["record"]
+            if data.get("repo") != repo or (base is not None and data.get("base") != base):
+                continue
+            if record["status"] != OperationStatus.EXECUTED.value:
+                continue
+            sha = data.get("target_sha") or record.get("target_release_id", "")
+            if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                result.setdefault(sha.lower(), {"reference": record.get("result_reference"),
+                    "merge_sha": record.get("result_commit_sha"), "base": data.get("base"),
+                    "completed_at": record.get("completed_at")})
+        return result
+
+    def ensure_target_not_already_reverted(self, service, sha, repo, base):
+        prior = self.completed_reverts(service, base=base).get(sha.lower())
+        if not prior or not prior.get("merge_sha"):
+            return
+        code, ref = self.request("GET", f"/repos/{repo}/git/ref/heads/{urllib.parse.quote(base, safe='/')}")
+        if code != 200:
+            raise RevertError(f"No se pudo comprobar el revert previo (HTTP {code}).")
+        if ref.get("object", {}).get("sha") == prior["merge_sha"]:
+            raise RevertError(f"El commit {sha} ya fue revertido en {prior.get('reference')}. "
+                f"{repo}:{base} sigue en ese merge; no hay un cambio nuevo para revertir. "
+                "Compruebe git pull y recarga del servidor local antes de repetir la reversión.")
 
     def _finish(self, data, status, detail, *, reference=None, commit=None):
         record = ExternalOperationRecord.model_validate(data["record"])
@@ -164,8 +197,9 @@ class GitHubRevertExecutor:
                 if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
                     raise RevertError("Se requiere el SHA completo del commit aprobado.")
                 branch = "vigia/revert-" + digest
-                data.update(repo=repo, base=base, branch=branch)
+                data.update(repo=repo, base=base, branch=branch, target_sha=sha)
                 self._save(data)
+                self.ensure_target_not_already_reverted(proposal.target_service, sha, repo, base)
                 if self._find_pr(data) is not None:
                     raise RevertError("Ya existe un PR para esta operación sin identidad local verificable; revise antes de reintentar.")
                 with tempfile.TemporaryDirectory(prefix="vigia-revert-", dir=self.work_dir) as temp:
@@ -184,6 +218,12 @@ class GitHubRevertExecutor:
                     if len(parents) > 2:
                         args += ["-m", "1"]
                     git([*args, sha])
+                    if not git(["diff", "--cached", "--name-only"]):
+                        prior = self.completed_reverts(proposal.target_service, base=base).get(sha.lower(), {})
+                        raise RevertError("La reversión no produce cambios: el objetivo ya está revertido o "
+                            "su efecto ya no existe en esta rama. "
+                            + (f"Revert anterior: {prior['reference']}. " if prior.get("reference") else "")
+                            + "No se creó un commit ni un PR; revise el SHA y el despliegue local.")
                     git(["-c", "commit.gpgsign=false", "commit", "-m",
                          f"Revert {sha}\n\nVigia proposal {proposal.proposal_id} version {proposal.version}."])
                     head = git(["rev-parse", "HEAD"])

@@ -16,6 +16,10 @@ Investigation rules (strict):
   deployments are registered. Use their sha and previous_sha to inspect recent code.
   A code_commit with deployment_status=unverified is not an active deployed release.
   Explain possible code defects and checks without claiming that merge proves deployment.
+- A prior_revert_reference means the commit already has a recorded repository revert.
+  If main still points to that revert, do not propose the same rollback again. Elevated
+  latency may mean the local bank server still needs git pull and reload. Explain that
+  deployment check and investigate any newer code separately; never undo a revert to recreate the fault.
 - search_logs pattern '*' selects errors, not all requests. records_reviewed and
   sample_examples describe the requests that were read. Zero matches with reviewed
   records means no matching errors in that sample, not a connection failure or absent logs.
