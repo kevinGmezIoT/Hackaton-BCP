@@ -15,6 +15,7 @@ from vigia.adapters.outbound.case_store import SqliteCaseStoreAdapter
 from vigia.adapters.outbound.drawio import DrawioArchitectureAdapter
 from vigia.adapters.outbound.executor import SimulatedActionExecutor, SimulationState
 from vigia.adapters.outbound.github import GitHubReleaseSourceAdapter, GitHubRepositoryAdapter
+from vigia.adapters.outbound.git_revert import GitHubRevertExecutor
 from vigia.adapters.outbound.http_telemetry import (
     HttpGetFn,
     PrometheusLokiTelemetryAdapter,
@@ -62,6 +63,14 @@ class PilotRuntimeConfig:
     clock: Callable[[], datetime] | None = None
     strict_rollback_validation: bool = True
     allow_unverified_rollback: bool = False
+    action_executor: str = "simulated"
+    revert_branches: dict[str, str] = field(default_factory=dict)
+    git_base_url: str = "https://github.com"
+    revert_work_dir: Path = Path("data/revert-workspaces")
+    revert_journal_path: Path = Path("data/git-reverts.db")
+    revert_author_name: str = "Vigia"
+    revert_author_email: str = "vigia@users.noreply.github.com"
+    revert_merge_method: str = "merge"
 
 
 def build_case_service(
@@ -156,6 +165,7 @@ def build_pilot_case_service(
             config.metrics_api_url,
             config.logs_api_url,
             config.github_service_repos,
+            config.action_executor != "simulated",
         )
     ):
         assert config.fixtures_dir is not None, "DEMO profile requires fixtures_dir."
@@ -248,7 +258,17 @@ def build_pilot_case_service(
         config.incidents_path or base_dir / "incidents.json",
         config.runbooks_dir or base_dir / "runbooks",
     )
-    executor = SimulatedActionExecutor(state)
+    if config.action_executor == "github_revert":
+        executor = GitHubRevertExecutor(config.github_service_repos, config.revert_branches,
+            token=os.environ.get("VIGIA_GITHUB_WRITE_TOKEN") or github_token,
+            api_url=config.github_api_url or "https://api.github.com", git_url=config.git_base_url,
+            work_dir=config.revert_work_dir, journal_path=config.revert_journal_path,
+            author_name=config.revert_author_name, author_email=config.revert_author_email,
+            merge_method=config.revert_merge_method)
+    elif config.action_executor == "simulated":
+        executor = SimulatedActionExecutor(state)
+    else:
+        raise ValueError("VIGIA_ACTION_EXECUTOR must be simulated or github_revert.")
     approvals = ApprovalService(
         releases,
         executor,

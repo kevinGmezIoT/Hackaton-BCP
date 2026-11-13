@@ -1255,6 +1255,9 @@ class CaseToolKit:
                 "justificacion": proposal.justification,
                 "requires_deployment_confirmation": proposal.requires_deployment_confirmation,
                 "target_commit_sha": proposal.target_commit_sha,
+                "execution_mode": proposal.execution_mode,
+                "target_repository": proposal.target_repository,
+                "target_branch": proposal.target_branch,
             },
         )
         if is_shadow:

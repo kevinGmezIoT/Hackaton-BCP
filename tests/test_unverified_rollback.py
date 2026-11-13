@@ -19,7 +19,7 @@ CUTOFF = datetime(2026, 11, 13, 20, 0, tzinfo=timezone.utc)
 SERVICE = "consulta_estado_cuenta"
 
 
-def open_case(*, enabled=True, latency=936, cite_diff=True, target=SHA, healthy_after=False):
+def open_case(*, enabled=True, latency=936, cite_diff=True, target=SHA, healthy_after=False, executor=None):
     import yaml
     repo = yaml.safe_load((ROOT / "config/services.yaml").read_text())["services"][0]["repository"]
 
@@ -61,6 +61,8 @@ def open_case(*, enabled=True, latency=936, cite_diff=True, target=SHA, healthy_
         allow_unverified_rollback=enabled, mode=OperationalMode.ASSISTED, clock=lambda: CUTOFF,
     )
     service, state, _ = build_pilot_case_service(cfg, model=model)
+    if executor is not None:
+        service._deps.approvals._executor = executor
     case = service.start_case(Alert(service=SERVICE, observed_at=CUTOFF, current_value=latency, threshold_value=800))
     return service, case, state
 
@@ -122,6 +124,47 @@ def test_unverified_commit_cannot_execute_on_a_real_executor():
             service.resolve_approval(case_id=case.case_id, proposal_id=case.proposal.proposal_id,
                 actor="Operador UI", decision=DecisionChoice.APPROVE, decided_at=CUTOFF)
         assert not state.operations
+        assert service.get_case(case.case_id).decision is None
+    finally:
+        service.close()
+
+
+def test_old_simulated_proposal_cannot_become_a_real_repository_write():
+    from types import SimpleNamespace
+    service, case, _ = open_case()
+    try:
+        service._deps.approvals._executor = SimpleNamespace(execution_mode="github_revert", is_simulated=False)
+        with pytest.raises(InactiveReleaseError, match="Executor changed"):
+            service.resolve_approval(case_id=case.case_id, proposal_id=case.proposal.proposal_id,
+                actor="Operador UI", decision=DecisionChoice.APPROVE, decided_at=CUTOFF)
+        assert service.get_case(case.case_id).decision is None
+    finally:
+        service.close()
+
+
+def test_repository_and_branch_are_frozen_in_real_revert_proposal():
+    from types import SimpleNamespace
+    import yaml
+    repo = yaml.safe_load((ROOT / "config/services.yaml").read_text())["services"][0]["repository"]
+    executor = SimpleNamespace(execution_mode="github_revert", is_simulated=False,
+        supports_unverified_commit_revert=True, target_spec=lambda _: (repo, "main"))
+    service, case, _ = open_case(executor=executor)
+    try:
+        assert case.proposal.target_repository == repo and case.proposal.target_branch == "main"
+        message = next(m for e in case.events for m in bridge_events(case, e, True) if m["tipo"] == "propuesta")
+        assert message["simulada"] is False
+        assert message["rama_objetivo"] == "main" and message["modo_ejecucion"] == "github_revert"
+        cfg = service._deps.catalog.get_service(SERVICE)
+        allowed = cfg.allowed_actions
+        cfg.allowed_actions = []
+        with pytest.raises(InactiveReleaseError, match="no longer enabled"):
+            service.resolve_approval(case_id=case.case_id, proposal_id=case.proposal.proposal_id,
+                actor="Operador UI", decision=DecisionChoice.APPROVE, decided_at=CUTOFF)
+        cfg.allowed_actions = allowed
+        executor.target_spec = lambda _: (repo, "other")
+        with pytest.raises(InactiveReleaseError, match="Repository or branch changed"):
+            service.resolve_approval(case_id=case.case_id, proposal_id=case.proposal.proposal_id,
+                actor="Operador UI", decision=DecisionChoice.APPROVE, decided_at=CUTOFF)
         assert service.get_case(case.case_id).decision is None
     finally:
         service.close()

@@ -90,6 +90,7 @@ class InvestigatorAgent:
             mode=case.mode,
             cutoff_override=active_cutoff,
             allow_unverified_rollback=deps.approvals.allow_unverified_rollback,
+            execution_mode=deps.approvals.execution_mode,
         )
         result = agent.invoke(
             {"messages": [HumanMessage(content=user_prompt)]},

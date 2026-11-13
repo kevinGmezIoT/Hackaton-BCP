@@ -626,6 +626,9 @@ class CaseService:
                 "execution_status": execution.status.value,
                 "operation_id": execution.operation_id,
                 "preventive_ticket_id": execution.preventive_ticket_id,
+                "result_reference": execution.result_reference,
+                "result_commit_sha": execution.result_commit_sha,
+                "execution_mode": reserved_case.proposal.execution_mode if reserved_case.proposal else "simulated",
             },
         )
         audit_rec = AuditRecord(
@@ -682,7 +685,7 @@ class CaseService:
             if existing.operation_id != op.operation_id
         ] + [op]
 
-        if op.status == OperationStatus.TIMEOUT:
+        if op.status in {OperationStatus.TIMEOUT, OperationStatus.PENDING}:
             self._store.save_case(case)
             return case
 
@@ -707,6 +710,8 @@ class CaseService:
                 executed_at=now,
                 preventive_ticket_id=op.external_ticket_id,
                 operation_id=op.operation_id,
+                result_reference=op.result_reference,
+                result_commit_sha=op.result_commit_sha,
             )
             case.execution = exec_result
 
@@ -747,6 +752,7 @@ class CaseService:
         case_id: str,
         *,
         verification_at: datetime | None = None,
+        final_attempt: bool = False,
     ) -> CaseRecord:
         """Resume verification when late post-action telemetry samples arrive."""
         case = self.get_case(case_id)
@@ -756,8 +762,23 @@ class CaseService:
             case,
             action_at=case.execution.executed_at,
             verification_at=verification_at,
+            final_attempt=final_attempt,
         )
         return case
+
+    def finish_execution_wait(self, case_id: str) -> None:
+        case = self.get_case(case_id)
+        if any(e.payload.get("execution_wait_expired") for e in case.events):
+            return
+        event = CaseEvent(event_type=EventType.MESSAGE, case_id=case_id, timestamp=self._now(),
+            role="Verification", summary="Terminó la espera automática sin confirmar el merge. "
+            "Revise el PR y el servidor local; la recuperación no está confirmada.",
+            payload={"final": True, "execution_wait_expired": True, "recuperado": False,
+                     "case_status": case.status.value})
+        case.events.append(event)
+        case.updated_at = event.timestamp
+        self._store.save_case(case)
+        self._deps.audit.emit_event(case.events[-1])
 
     def _verify_recovery(
         self,
@@ -765,10 +786,12 @@ class CaseService:
         *,
         action_at: datetime,
         verification_at: datetime | None = None,
+        final_attempt: bool = False,
     ) -> VerificationResult:
         """Require sustained post-execution recovery, traffic coverage, and clean dependency logs."""
         assert case.proposal is not None
-        verify_time = verification_at or (action_at + timedelta(minutes=10))
+        verify_time = verification_at or (self._now() if case.proposal.execution_mode == "github_revert"
+                                          else action_at + timedelta(minutes=10))
         service_cfg = self._deps.catalog.get_service(case.alert.service)
         threshold = (
             case.alert.threshold_value
@@ -946,6 +969,7 @@ class CaseService:
             references=[series.reproducible_query],
             payload={
                 "recovered": recovered,
+                "final_attempt": final_attempt,
                 "metric_value": post_value,
                 "case_status": case.status.value,
                 "consecutive_healthy_points": consecutive_healthy,

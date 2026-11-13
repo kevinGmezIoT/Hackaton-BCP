@@ -184,12 +184,32 @@ class ApprovalService:
         self._strict_rollback_validation = strict_rollback_validation
         self.allow_unverified_rollback = allow_unverified_rollback
 
+    @property
+    def execution_is_simulated(self) -> bool:
+        return bool(getattr(self._executor, "is_simulated", False))
+
+    @property
+    def execution_mode(self) -> str:
+        return getattr(self._executor, "execution_mode", "simulated")
+
+    def _git_target(self, service: str):
+        try:
+            return self._executor.target_spec(service)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise InactiveReleaseError(f"No se pudo validar el destino Git configurado: {exc}") from exc
+
     def _effective_mode(self, case: CaseRecord) -> OperationalMode:
         return case.mode or self._mode
 
     def get_operation_status(self, operation_id: str):
         """Query an external pipeline operation status via the executor port."""
         return self._executor.get_operation_status(operation_id)
+
+    def pending_operation_id(self, case: CaseRecord) -> str | None:
+        if not case.proposal or not hasattr(self._executor, "operation_id_for_key"):
+            return None
+        p = case.proposal
+        return self._executor.operation_id_for_key(f"op:{case.case_id}:{p.proposal_id}:{p.target_release_id}")
 
     def _current_revision_number(self, case: CaseRecord) -> int:
         if case.revisions:
@@ -271,6 +291,24 @@ class ApprovalService:
                 )
                 all_cited.append(ev.evidence_id)
 
+        execution_mode = getattr(self._executor, "execution_mode", "simulated")
+        target_repo = target_branch = None
+        target_sha = unverified_sha
+        if execution_mode == "github_revert" and action == ActionType.ROLLBACK_CHANGE:
+            target_repo, target_branch = self._git_target(target_service)
+            cfg = self._catalog.get_service(target_service) if self._catalog else None
+            if cfg is None or cfg.repository != target_repo:
+                raise InsufficientRollbackEvidenceError("Revert repository must match the registered service repository.")
+            if action not in cfg.allowed_actions:
+                raise InsufficientRollbackEvidenceError("Rollback is not enabled in the service catalog.")
+            if target_sha is None:
+                active = self._release_source.resolve_active_releases(target_service, case.alert.environment, self._current_cutoff(case))
+                target_sha = next((r.deployed_sha for r in active.releases if r.release_id == target_release_id), None)
+            if not target_sha or not re.fullmatch(r"[0-9a-fA-F]{40}", target_sha):
+                raise InsufficientRollbackEvidenceError("GitHub revert requires the full target commit SHA.")
+            justification = (f"Se propone crear e integrar un commit de revert en {target_repo}:{target_branch}. "
+                             "Después se requiere git pull y recarga manual del servidor local. " + justification)
+
         risk_level = compute_risk_level(action)
         timestamp = now or datetime.now(timezone.utc)
         effective_mode = self._effective_mode(case)
@@ -297,7 +335,8 @@ class ApprovalService:
             version=next_version,
             created_at=timestamp,
             requires_deployment_confirmation=unverified_sha is not None,
-            target_commit_sha=unverified_sha,
+            target_commit_sha=target_sha,
+            execution_mode=execution_mode, target_repository=target_repo, target_branch=target_branch,
         )
         case.proposal = proposal
         if case.revisions:
@@ -367,9 +406,21 @@ class ApprovalService:
     def _ensure_execution_target(self, case: CaseRecord, at_time: datetime) -> None:
         proposal = case.proposal
         assert proposal is not None
+        mode = getattr(self._executor, "execution_mode", "simulated")
+        if proposal.execution_mode != mode:
+            raise InactiveReleaseError("Executor changed since proposal creation; open a new proposal before approving.")
+        if mode == "github_revert" and self._git_target(proposal.target_service) != (
+            proposal.target_repository, proposal.target_branch
+        ):
+            raise InactiveReleaseError("Repository or branch changed since approval was requested.")
+        if mode == "github_revert":
+            cfg = self._catalog.get_service(proposal.target_service) if self._catalog else None
+            if cfg is None or proposal.action not in cfg.allowed_actions:
+                raise InactiveReleaseError("Rollback is no longer enabled in the service catalog.")
         if proposal.requires_deployment_confirmation:
-            if not self.allow_unverified_rollback or not getattr(self._executor, "is_simulated", False):
-                raise InactiveReleaseError("An unverified commit may only execute with the explicit demo policy and a simulated executor.")
+            code_revert = mode == "github_revert" and getattr(self._executor, "supports_unverified_commit_revert", False)
+            if not self.allow_unverified_rollback or not (self.execution_is_simulated or code_revert):
+                raise InactiveReleaseError("An unverified commit requires the explicit demo policy and a simulated executor or approved GitHub code revert executor.")
             sha = self._validate_unverified_rollback(
                 case, proposal.target_service, proposal.target_release_id,
                 EvidenceRegistry(case).get_many(proposal.evidence_ids),
@@ -670,6 +721,8 @@ class ApprovalService:
                     executed_at=op.completed_at or op.started_at,
                     preventive_ticket_id=op.external_ticket_id,
                     operation_id=op.operation_id,
+                    result_reference=op.result_reference,
+                    result_commit_sha=op.result_commit_sha,
                 )
             else:
                 execution = self._executor.execute_action(proposal)

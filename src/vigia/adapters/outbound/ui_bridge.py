@@ -8,6 +8,7 @@ import math
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -105,6 +106,9 @@ class BridgeClient:
 
 
 def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[dict]:
+    execution_mode = event.payload.get("execution_mode", case.proposal.execution_mode if case.proposal else None)
+    if execution_mode is not None:
+        simulated = execution_mode == "simulated"
     revision = event.payload.get("revision_number", 1)
     if event.event_type == EventType.CONVERSATION and event.payload.get("status") == "pending":
         revision = event.payload.get("base_revision", 1) + 1
@@ -166,7 +170,10 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
                  "despliegue_confirmado": (not payload.get("requires_deployment_confirmation",
                      proposal.requires_deployment_confirmation if proposal else False))
                      if payload["action"] == "rollback_change" else None,
-                 "commit_objetivo": payload.get("target_commit_sha", proposal.target_commit_sha if proposal else None)}]
+                 "commit_objetivo": payload.get("target_commit_sha", proposal.target_commit_sha if proposal else None),
+                 "modo_ejecucion": execution_mode,
+                 "repositorio_objetivo": payload.get("target_repository", proposal.target_repository if proposal else None),
+                 "rama_objetivo": payload.get("target_branch", proposal.target_branch if proposal else None)}]
     if kind == EventType.STEP:
         tool = TOOLS.get(event.tool_name, event.tool_name or "investigar")
         summary = f"Consulta de {tool.replace('_', ' ')} completada."
@@ -208,6 +215,8 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
             summary = {"executed": "Se completó la acción aprobada.",
                        "failed": "Falló la ejecución de la acción aprobada."}.get(
                            status, "Se registró la operación. Pendiente de confirmación.")
+            if execution_mode == "github_revert":
+                summary = event.summary
         role = "Detección" if verification else ("Acción" if rejected or status == "executed" else "Diagnóstico")
         step = {**base, "tipo": "paso", "rol": role,
                 "herramienta": "verificar_recuperacion" if verification else ACTIONS.get(
@@ -216,7 +225,9 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
         if simulated:
             step["simulada"] = True
         result = [step]
-        if verification or status in {"failed", "rejected"}:
+        final_verification = verification and (execution_mode != "github_revert" or
+            payload.get("recovered") or payload.get("final_attempt"))
+        if final_verification or status in {"failed", "rejected"}:
             result.append({**base, "id": base["id"] + "-cierre", "tipo": "mensaje", "texto": summary,
                            "recuperado": bool(payload.get("recovered")) if verification else False,
                            "estado_caso": payload.get("case_status", case.status.value),
@@ -225,19 +236,24 @@ def bridge_events(case: CaseRecord, event: CaseEvent, simulated: bool) -> list[d
     if kind == EventType.MESSAGE:
         # An initial report must not close a case if the operator already clicked approve.
         # Its reasoning is available in the proposal and the actual tool steps.
-        if any(e.event_type == EventType.PROPOSAL and e.sequence_id < event.sequence_id for e in case.events):
+        if not payload.get("final") and any(e.event_type == EventType.PROPOSAL and e.sequence_id < event.sequence_id for e in case.events):
             return []
-        return [{**base, "tipo": "mensaje", "texto": event.summary}]
+        return [{**base, "tipo": "mensaje", "texto": event.summary,
+                 **({"recuperado": False, "estado_caso": payload.get("case_status")} if payload.get("final") else {})}]
     return []
 
 
 class BridgeRelay:
     """Deliver committed case events in order. Poll votes independently of delivery."""
 
-    def __init__(self, service: CaseService, client: BridgeClient, db_path: Path | str, *, simulated: bool):
+    def __init__(self, service: CaseService, client: BridgeClient, db_path: Path | str, *, simulated: bool,
+                 recovery_poll_seconds: float = 15, recovery_timeout_seconds: float = 600):
         self.service = service
         self.client = client
         self.simulated = simulated
+        self.recovery_poll_seconds = max(1, recovery_poll_seconds)
+        self.recovery_timeout_seconds = max(1, recovery_timeout_seconds)
+        self.next_recovery: dict[str, float] = {}
         self.stop_event = threading.Event()
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS bridge_cursor "
@@ -317,6 +333,38 @@ class BridgeRelay:
                                       decision=DecisionChoice.APPROVE if vote == "aprobar" else DecisionChoice.REJECT,
                                       idempotency_key=f"puente/{case.case_id}/{p.proposal_id}/{p.version}")
 
+    def recover(self):
+        """Observe repository merges and wait for metrics after the operator's manual deployment."""
+        now = self.service._now()
+        for case in self.service.list_cases():
+            p, execution = case.proposal, case.execution
+            if not p or p.execution_mode != "github_revert":
+                continue
+            if p.status not in {ProposalStatus.APPROVED, ProposalStatus.EXECUTED}:
+                continue
+            if case.verification and case.verification.recovered:
+                continue
+            if any(e.event_type == EventType.VERIFICATION and e.payload.get("final_attempt") for e in case.events):
+                continue
+            if any(e.payload.get("execution_wait_expired") for e in case.events):
+                continue
+            if time.monotonic() < self.next_recovery.get(case.case_id, 0):
+                continue
+            self.next_recovery[case.case_id] = time.monotonic() + self.recovery_poll_seconds
+            if not execution or execution.status == ProposalStatus.APPROVED:
+                operation_id = execution.operation_id if execution else self.service._deps.approvals.pending_operation_id(case)
+                if operation_id and self.service._deps.approvals.get_operation_status(operation_id):
+                    self.service.reconcile_operation(case_id=case.case_id, operation_id=operation_id, verification_at=now)
+                start = execution.executed_at if execution else case.decision.decided_at if case.decision else case.created_at
+                latest = self.service.get_case(case.case_id)
+                if (now - start).total_seconds() >= self.recovery_timeout_seconds and (
+                    not latest.execution or latest.execution.status == ProposalStatus.APPROVED
+                ):
+                    self.service.finish_execution_wait(case.case_id)
+            elif execution.status == ProposalStatus.EXECUTED:
+                expired = (now - execution.executed_at).total_seconds() >= self.recovery_timeout_seconds
+                self.service.verify_case_recovery(case.case_id, verification_at=now, final_attempt=expired)
+
     def _run(self, task):
         delay = 0.3
         while not self.stop_event.is_set():
@@ -331,7 +379,7 @@ class BridgeRelay:
             self.stop_event.wait(delay)
 
     def __enter__(self):
-        for task in (self.deliver, self.poll):
+        for task in (self.deliver, self.poll, self.recover):
             thread = threading.Thread(target=self._run, args=(task,), name=f"bridge-{task.__name__}", daemon=True)
             thread.start()
             self.threads.append(thread)

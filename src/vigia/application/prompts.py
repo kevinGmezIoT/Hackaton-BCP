@@ -61,6 +61,7 @@ def build_case_user_prompt(
     mode: OperationalMode = OperationalMode.ASSISTED,
     cutoff_override: str | None = None,
     allow_unverified_rollback: bool = False,
+    execution_mode: str = "simulated",
 ) -> str:
     """Build the initial investigation prompt for the investigator agent."""
     cutoff_str = cutoff_override or alert.effective_cutoff.isoformat()
@@ -100,8 +101,11 @@ def build_case_user_prompt(
             "code_change and code_diff evidence. Explain the causal code mechanism in the hypothesis and "
             "explicitly disclose that resolve_release does not confirm a deployment. "
             "Do not substitute an automatic notify_team action merely because deployment is unverified. "
-            "The backend computes high risk and waits for human approval. Execution of this unverified "
-            "target is simulated only; never claim a real rollback or recovery without measured verification."
+            "The backend computes high risk and waits for human approval. "
+            + ("The approved operation creates a Git revert commit and merges a PR in the configured repository. "
+               "It does not deploy to the local bank server; a person must git pull and reload it. "
+               if execution_mode == "github_revert" else "Execution is simulated only. ")
+            + "Never claim deployment or recovery without measured verification."
         )
     lines.append(
         "\nUse the tools to verify the anomaly and projection, trace dependencies, resolve active releases, "

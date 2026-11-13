@@ -473,6 +473,14 @@ def _build_runtime_config(
         github_service_repos=github_repos,
         strict_rollback_validation=(profile == RuntimeProfile.PILOT),
         allow_unverified_rollback=os.environ.get("VIGIA_ALLOW_UNVERIFIED_ROLLBACK", "false").lower() in {"true", "1", "yes"},
+        action_executor=os.environ.get("VIGIA_ACTION_EXECUTOR", "simulated"),
+        revert_branches=_parse_key_value_pairs(None, os.environ.get("VIGIA_REVERT_BRANCHES")),
+        git_base_url=os.environ.get("VIGIA_GIT_BASE_URL", "https://github.com"),
+        revert_work_dir=Path(os.environ.get("VIGIA_REVERT_WORK_DIR", "data/revert-workspaces")),
+        revert_journal_path=Path(os.environ.get("VIGIA_REVERT_JOURNAL_PATH", "data/git-reverts.db")),
+        revert_author_name=os.environ.get("VIGIA_REVERT_AUTHOR_NAME", "Vigia"),
+        revert_author_email=os.environ.get("VIGIA_REVERT_AUTHOR_EMAIL", "vigia@users.noreply.github.com"),
+        revert_merge_method=os.environ.get("VIGIA_REVERT_MERGE_METHOD", "merge"),
     )
     return cfg, base_sha, deployed_sha
 
@@ -644,7 +652,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(f"Serving Vigía Pilot API & Console at http://{args.host}:{args.port} (mode={mode.value})")
                 try:
-                    relay = (BridgeRelay(service, bridge_client, runtime_cfg.db_path, simulated=True)
+                    relay = (BridgeRelay(service, bridge_client, runtime_cfg.db_path,
+                                         simulated=service._deps.approvals.execution_is_simulated,
+                                         recovery_poll_seconds=float(os.environ.get("VIGIA_RECOVERY_POLL_SECONDS", "15")),
+                                         recovery_timeout_seconds=float(os.environ.get("VIGIA_RECOVERY_TIMEOUT_SECONDS", "600")))
                              if bridge_client else nullcontext())
                     with relay:
                         serve_http(app, host=args.host, port=args.port)

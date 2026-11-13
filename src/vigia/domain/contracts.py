@@ -608,6 +608,9 @@ class ActionProposal(BaseModel):
     created_at: datetime
     requires_deployment_confirmation: bool = False
     target_commit_sha: str | None = None
+    execution_mode: str = "simulated"
+    target_repository: str | None = None
+    target_branch: str | None = None
 
 
 class ProposalReview(BaseModel):
@@ -656,6 +659,8 @@ class ExternalOperationRecord(BaseModel):
     operation_key: str
     status: OperationStatus
     detail: str = ""
+    result_reference: str | None = None
+    result_commit_sha: str | None = None
     started_at: datetime
     completed_at: datetime | None = None
     external_ticket_id: str | None = None
@@ -670,6 +675,8 @@ class ExecutionResult(BaseModel):
     action: ActionType
     status: ProposalStatus
     detail: str
+    result_reference: str | None = None
+    result_commit_sha: str | None = None
     executed_at: datetime
     preventive_ticket_id: str | None = None
     operation_id: str | None = None
