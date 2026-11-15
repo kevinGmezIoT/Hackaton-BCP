@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local journal and isolated clones for approved repository reverts.
+data/git-reverts.db*
+data/revert-workspaces/
